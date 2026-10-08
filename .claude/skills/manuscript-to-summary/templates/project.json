@@ -1,0 +1,14 @@
+{
+  "id": "",
+  "name": "",
+  "aliases": [],
+  "match_paths": [],
+  "context": "（一段話描述專案領域與常見主題，供 STT 糾錯時判斷語境，例：K36 / cms-front，涉及博弈後台、三方支付、優惠系統…）",
+  "dictionary_categories": ["people", "domain_terms", "feature_terms"],
+  "summary": {
+    "rules": []
+  },
+  "stt": {
+    "language": "zh-TW"
+  }
+}

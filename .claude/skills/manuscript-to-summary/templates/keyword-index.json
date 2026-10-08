@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "purpose": "STT 逐字稿名詞糾錯字典，未來轉錄時可作為先驗詞庫；key 為易誤聽詞，value 為專案正確用語"
+  },
+  "modules_touched": [],
+  "tech_stack_hints": {}
+}

@@ -33,3 +33,5 @@ inputs/
 outputs/
 
 .claude/skills/skymove-mom
+# manuscript-to-summary per-project data (dictionary, summaries, transcripts)
+projects/
