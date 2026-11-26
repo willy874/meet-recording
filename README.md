@@ -24,7 +24,7 @@
 | 工具 | 版本 | 用途 |
 |------|------|------|
 | **Python** | 3.10+ | 後端 + Whisper |
-| **Node.js** | 18+ | 前端 dev server / build |
+| **Node.js** | 18+ | 前端 build（開發時另有 dev server） |
 | **ffmpeg** | 任意現代版本 | 解碼上傳檔案；直播模式做 listener 與錄影 muxing |
 
 macOS（Homebrew）一行裝完：
@@ -75,22 +75,39 @@ export PATH="$PWD:$PATH"          # 暫時；寫進 ~/.zshrc 永久
 
 CLI 會：
 1. 起 backend（uvicorn reload，預設 `:7001`），把 `--outputs-dir` 寫進 `MEET_OUTPUTS_DIR`，所有逐字稿／錄影檔都會落到這個資料夾
-2. 起 frontend（Vite dev server，預設 `:7002`）
+2. 前端原始碼有變動時自動 `vite build` 成 production 版（`frontend/dist/`），由 backend 直接提供 Web UI——**同一個埠**，不另起前端伺服器
 3. 印 banner、自動用系統預設瀏覽器開 Web UI（`--open`）
-4. Ctrl-C 時把兩個一起收掉
+4. Ctrl-C 時把 backend 收掉
+
+> **為什麼不用 Vite dev server？** dev server 載入的是 React 開發版，它會為幾乎每次元件重繪記一筆 `performance.measure()` 且永不釋放；長時間直播轉錄下瀏覽器分頁會累積到數 GB。日常使用一律走 production build；只有改前端時才用 `--dev`（或 `npm run dev`）。
 
 Banner 長這樣（在支援 OSC-8 的終端機裡 URL 可 Cmd-Click）：
 
 ```
 ╭──────────────── Meet · ready ────────────────╮
-│  Web UI  http://localhost:7002              │
+│  Web UI  http://localhost:7001              │
 │ Backend  http://127.0.0.1:7001              │
 │ Outputs  /Users/you/code/meet/outputs       │
 │          serve mode — Ctrl-C to stop        │
 ╰─────────────────────────────────────────────╯
 ```
 
-### 方式二：手動分開啟動
+### 方式二：npm 指令
+
+```bash
+npm start      # = ./meet-cli --serve --share：build（如需要）+ backend，Web UI 在 http://localhost:7001
+npm run build  # 只重新 build 前端（backend 不用重啟，重新整理頁面即生效）
+```
+
+### 方式三：開發前端（Vite，熱重載）
+
+只在**修改前端**時使用；React 開發版長時間轉錄會吃大量瀏覽器記憶體（dev 模式已每 10 秒自動清掉累積的 performance 紀錄做為保險）。
+
+```bash
+npm run dev                       # backend :7001 + Vite :7002（或 ./meet-cli --serve --dev）
+```
+
+或手動分開啟動：
 
 ```bash
 # Terminal A — 後端
@@ -105,8 +122,7 @@ cd frontend
 npm run dev                       # http://localhost:7002
 ```
 
-Vite 已將 `/api` proxy 到 `http://localhost:7001`，前端不需處理 CORS。  
-Production build：`npm run build`，產物在 `frontend/dist/`。
+Vite 已將 `/api` proxy 到 `http://localhost:7001`，前端不需處理 CORS。
 
 ---
 
@@ -114,7 +130,7 @@ Production build：`npm run build`，產物在 `frontend/dist/`。
 
 ### A. 檔案轉錄
 
-1. 開 `http://localhost:7002`
+1. 開 `http://localhost:7001`（用 `--dev` 開發時是 `:7002`）
 2. 左欄「+ 新轉錄」→ 上方分頁停在「**檔案上傳**」
 3. 選音訊／影片檔（任何 ffmpeg 認得的格式都行：mp3 / m4a / wav / mp4 / mkv …）
 4. 選語言（預設**繁體中文**）、視需要開關 VAD 過濾靜音
@@ -304,7 +320,8 @@ ffmpeg -i tcp://0.0.0.0:9999?listen=1 \
 | `--label TEXT` | 直播任務在側欄顯示的標籤 |
 | `--serve` | servers-only；不建任何 job，由 Web UI 控制 |
 | `--outputs-dir DIR` | 後端逐字稿／錄影輸出目錄（注入 `MEET_OUTPUTS_DIR`） |
-| `--web` / `--web-port N` | 同時起前端 dev server |
+| `--web` | 同時提供 Web UI（backend 直接提供 production build，原始碼有變會自動重 build） |
+| `--dev` / `--web-port N` | 改用 Vite dev server（熱重載、React 開發版，只供開發前端；imply `--web`），預設 port `7002` |
 | `--open` | 啟動完用系統預設瀏覽器開 Web UI（imply `--web`） |
 | `--json` | NDJSON 輸出（取代 TUI） |
 | `--host` / `--port` | 接到非預設 backend；可搭 `--no-autostart` |
@@ -328,7 +345,8 @@ ffmpeg -i tcp://0.0.0.0:9999?listen=1 \
 | `MEET_LIVE_MAX_BACKLOG` | `600` | 轉錄落後時最多在記憶體暫存幾秒音訊，超過就丟掉最舊的 |
 | `MEET_LIVE_SILENCE_ALERT` | `5` | 連續靜音幾秒後跳出「收不到聲音」警告 |
 | `MEET_LIVE_SILENCE_PEAK` | `0.003` | 判定為靜音的振幅門檻（約 -50 dBFS）；環境底噪會誤觸發時調高 |
-| `MEET_WEB_PORT` | `7002` | CLI `--web` 預設 port |
+| `MEET_WEB_PORT` | `7002` | CLI `--dev`（Vite dev server）預設 port |
+| `MEET_FRONTEND_DIST` | `<repo>/frontend/dist` | backend 提供 Web UI 的 build 目錄 |
 
 ---
 
@@ -490,7 +508,9 @@ ffmpeg -i tcp://0.0.0.0:9999?listen=1 \
 | `outputs/` 沒看到檔案 | CLI 沒帶 `--outputs-dir` 或後端是別人起的；`/api/health` 看 `outputs_dir` 真實位置 |
 | 想知道 OBS 有沒有「同時錄到本地」 | `pgrep -lf obs-ffmpeg-mux`；自訂 FFmpeg 「輸出到 URL」模式下不會跑 mux 程序、不會有本地檔 |
 | Whisper 模型下載慢／斷 | 改小模型試（`WHISPER_MODEL=small`），或先手動 `huggingface-cli` 下載 |
-| 前端打開 `localhost:7002` 沒回應 | vite 預設 bind `localhost`（IPv6）；CLI 已會 fallback `localhost`，但若用 `127.0.0.1` 連可能不通，改用 `localhost` |
+| 前端打開 `localhost:7002` 沒回應 | `:7002` 只有 `--dev` / `npm run dev` 才會起；日常 Web UI 在 `:7001`。若是 dev 模式：vite 預設 bind `localhost`（IPv6），用 `127.0.0.1` 連可能不通，改用 `localhost` |
+| 長時間轉錄瀏覽器記憶體飆到數 GB | 用的是 Vite dev server（React 開發版）。改用 `npm start` / `meet-cli --serve`（production build）；舊版前端另有每秒整頁重繪的問題，已一併修正 |
+| 打開 Web UI 看到「前端尚未 build」 | `npm run build`（需先在 `frontend/` 跑過 `npm install`），再重新整理 |
 
 ---
 

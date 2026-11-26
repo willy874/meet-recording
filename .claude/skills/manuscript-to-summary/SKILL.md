@@ -70,9 +70,9 @@ keyword-index.json ──(Step 2 load)──► 套到本次逐字稿糾錯
      ```bash
      "$MEET_PROJECT/meet-cli" --serve --outputs-dir "<data_dir>" --open
      ```
-   - **有回應** → `--outputs-dir` 不會生效。讀 health 的 `outputs_dir`，和 `data_dir` 不同就 `POST /api/outputs-dir`（body `{"path": "<data_dir>"}`）切過去，再 `open http://localhost:7002`。
+   - **有回應** → `--outputs-dir` 不會生效。讀 health 的 `outputs_dir`，和 `data_dir` 不同就 `POST /api/outputs-dir`（body `{"path": "<data_dir>"}`）切過去，再 `open http://localhost:7001`。
    - 切換 outputs-dir 會**寫進 `~/.meet/config.json`**，之後的轉錄預設也會存到這個專案。回報時要提醒使用者，並附上原本的 `outputs_dir`，方便切回。
-4. **告知使用者**：Web UI 已開啟（`http://localhost:7002`），請上傳音訊／影片或用 OBS 直播開始轉錄；完成後本 skill 會自動接手。
+4. **告知使用者**：Web UI 已開啟（`http://localhost:7001`），請上傳音訊／影片或用 OBS 直播開始轉錄；完成後本 skill 會自動接手。
 5. **等待轉錄完成**：用 `Monitor` 的 until-loop 輪詢 `GET http://127.0.0.1:7001/api/jobs`（約 15 秒一次），條件為「存在 `created_at >= START` 且 `status` 為 `done`／`error`／`cancelled` 的任務」。不要用前景 sleep 迴圈。
    - `error`／`cancelled` → 回報狀態與 `error` 欄位，用 `AskUserQuestion` 問使用者要重新轉錄還是結束。
    - 同時有多筆完成的任務 → `AskUserQuestion` 讓使用者挑選。

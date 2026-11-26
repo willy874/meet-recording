@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import {
   AppBar, Toolbar, Typography, Container, Box, Stack, Card, CardContent,
@@ -114,17 +114,32 @@ export default function App() {
     setSelected(id)
   }
 
-  const refreshJobs = async () => {
+  // Last poll's raw body. The list is polled every 2 s but rarely changes;
+  // handing React an identical-but-new array would re-render the sidebar
+  // (and, before JobDetail was memoized, the whole transcript) for nothing.
+  const lastJobsBody = useRef('')
+
+  // Stable identity: JobDetail is memoized and receives this as a prop.
+  const refreshJobs = useCallback(async () => {
     try {
       const r = await fetch('/api/jobs')
-      const data = await r.json()
-      setJobs(data.jobs)
-      if (!initialSelectDone.current && data.jobs.length > 0) {
-        setSelected(data.jobs[0].id)
+      const body = await r.text()
+      if (body !== lastJobsBody.current) {
+        lastJobsBody.current = body
+        const data = JSON.parse(body)
+        setJobs(data.jobs)
+        if (!initialSelectDone.current && data.jobs.length > 0) {
+          setSelected(data.jobs[0].id)
+        }
       }
       initialSelectDone.current = true
     } catch { /* ignore */ }
-  }
+  }, [])
+
+  const handleMissing = useCallback(
+    () => setSelected((cur) => (cur === selected ? null : cur)),
+    [selected],
+  )
 
   const refreshOutputsDir = async () => {
     try {
@@ -178,6 +193,8 @@ export default function App() {
             onRefresh={refreshJobs}
             onDeleted={(id) => {
               setJobs((prev) => prev.filter((j) => j.id !== id))
+              // Force the next poll to apply even if it matches the pre-delete body.
+              lastJobsBody.current = ''
               if (selected === id) setSelected(null)
             }}
           />
@@ -188,7 +205,7 @@ export default function App() {
                   jobId={selected}
                   onChange={refreshJobs}
                   // Deleted from another tab or the CLI, or the backend restarted.
-                  onMissing={() => setSelected((cur) => (cur === selected ? null : cur))}
+                  onMissing={handleMissing}
                   onCancelPendingChange={setCancelPending}
                 />
               : <NewJob
@@ -1385,7 +1402,74 @@ function AudioMeter({ levels }: { levels: RefObject<LevelState> }) {
   return <canvas ref={canvasRef} style={{ width: '100%', height: 64, display: 'block' }} />
 }
 
-function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
+/** Wall clock (unix seconds) that ticks once a second while `active`.
+ *
+ *  Kept out of JobDetail on purpose: a ticking state there re-rendered the
+ *  entire transcript every second. Each consumer below is a leaf, so a tick
+ *  repaints a few characters of text and nothing else.
+ */
+function useNow(active: boolean) {
+  const [now, setNow] = useState(() => Date.now() / 1000)
+  useEffect(() => {
+    if (!active) return
+    setNow(Date.now() / 1000)
+    const t = setInterval(() => setNow(Date.now() / 1000), 1000)
+    return () => clearInterval(t)
+  }, [active])
+  return now
+}
+
+function StopwatchText({ sw }: { sw: Stopwatch }) {
+  const now = useNow(sw.since !== null)
+  return <>{formatClock(swRead(sw, now))}</>
+}
+
+/** Remaining time: model-based until there's enough real throughput to extrapolate from. */
+function EtaText({ estimate, lastEnd, procClock }: { estimate: Estimate; lastEnd: number; procClock: Stopwatch }) {
+  const now = useNow(procClock.since !== null)
+  const processingSeconds = swRead(procClock, now)
+  const progress = estimate.duration_seconds > 0 ? Math.min(1, lastEnd / estimate.duration_seconds) : 0
+  const remaining = lastEnd >= 30 && processingSeconds > 0
+    ? Math.max(0, (processingSeconds / lastEnd) * (estimate.duration_seconds - lastEnd))
+    : Math.max(0, estimate.eta_seconds * (1 - progress))
+  return <>{formatDuration(remaining)}</>
+}
+
+// Rows per transcript block. Segments are append-only within a job, so every
+// block but the last is frozen: memo skips it on re-render, and the browser
+// skips its layout/paint while it's scrolled out of view.
+const SEGMENT_BLOCK = 50
+
+const SegmentBlock = memo(
+  function SegmentBlock({ items }: { items: Segment[] }) {
+    return (
+      <div className="seg-block">
+        {items.map((s, i) => (
+          <div className="seg" key={i}>
+            <span className="seg-ts">[{formatTs(s.start)}]</span>
+            <span className="seg-text">{s.text}</span>
+          </div>
+        ))}
+      </div>
+    )
+  },
+  // Same first segment + same length ⇒ same rows (append-only), and avoids
+  // comparing a freshly sliced array by identity.
+  (a, b) => a.items.length === b.items.length && a.items[0] === b.items[0],
+)
+
+/** The transcript body. Plain DOM rather than MUI Stack/Typography per row:
+ *  a multi-hour meeting has thousands of rows, and per-row components were the
+ *  bulk of every re-render. */
+const TranscriptList = memo(function TranscriptList({ segments }: { segments: Segment[] }) {
+  const blocks = []
+  for (let i = 0; i < segments.length; i += SEGMENT_BLOCK) {
+    blocks.push(<SegmentBlock key={i} items={segments.slice(i, i + SEGMENT_BLOCK)} />)
+  }
+  return <>{blocks}</>
+})
+
+const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
   jobId: string
   onChange: () => void
   onMissing: () => void
@@ -1420,7 +1504,6 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
   // File: time the worker has spent transcribing (pauses excluded).
   const [recClock, setRecClock] = useState<Stopwatch>(STOPWATCH_ZERO)
   const [procClock, setProcClock] = useState<Stopwatch>(STOPWATCH_ZERO)
-  const [now, setNow] = useState(() => Date.now() / 1000)
   const transcriptRef = useRef<HTMLDivElement | null>(null)
   const autoScrollRef = useRef(true)
   const sseAbortRef = useRef<AbortController | null>(null)
@@ -1460,6 +1543,10 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
           buf += decoder.decode(value, { stream: true })
           const parts = buf.split('\n\n')
           buf = parts.pop() ?? ''
+          // One state update per network read, not per segment: opening a
+          // long job replays thousands of segments, and appending them one by
+          // one copies the whole array each time.
+          const newSegments: Segment[] = []
           for (const chunk of parts) {
             const line = chunk.split('\n').find((l) => l.startsWith('data: '))
             if (!line) continue
@@ -1497,7 +1584,7 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
             }
             else if (ev.type === 'audio_silent') setAudioSilent(!!ev.silent)
             else if (ev.type === 'backlog') setBacklog(ev.lagging ? ev.seconds : 0)
-            else if (ev.type === 'segment') setSegments((prev) => [...prev, ev])
+            else if (ev.type === 'segment') newSegments.push({ start: ev.start, end: ev.end, text: ev.text })
             else if (ev.type === 'state') {
               setStatus(ev.status)
               if (ev.error) setError(ev.error)
@@ -1506,6 +1593,7 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
             else if (ev.type === 'error') setError(ev.message)
             else if (ev.type === 'warning') setWarning(ev.message)
           }
+          if (newSegments.length) setSegments((prev) => prev.concat(newSegments))
         }
       } catch (e: unknown) {
         if ((e as Error).name !== 'AbortError') setError((e as Error).message)
@@ -1514,14 +1602,6 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
     return () => ctrl.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jobId])
-
-  const clockRunning = recClock.since !== null || procClock.since !== null
-  useEffect(() => {
-    if (!clockRunning) return
-    setNow(Date.now() / 1000)
-    const t = setInterval(() => setNow(Date.now() / 1000), 1000)
-    return () => clearInterval(t)
-  }, [clockRunning])
 
   useEffect(() => {
     const el = transcriptRef.current
@@ -1576,16 +1656,8 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
 
   const lastEnd = segments.length ? segments[segments.length - 1].end : 0
   const progress = estimate && estimate.duration_seconds > 0 ? Math.min(1, lastEnd / estimate.duration_seconds) : 0
-  const recordedSeconds = swRead(recClock, now)
-  const processingSeconds = swRead(procClock, now)
-  // Model-based ETA until there's enough real throughput to extrapolate from.
-  const remainingEta = estimate
-    ? lastEnd >= 30 && processingSeconds > 0
-      ? Math.max(0, (processingSeconds / lastEnd) * (estimate.duration_seconds - lastEnd))
-      : Math.max(0, estimate.eta_seconds * (1 - progress))
-    : 0
-  const fullText = segments.map((s) => s.text).join('\n')
-  const handleCopy = () => navigator.clipboard.writeText(fullText)
+  // Built on click: joining thousands of segments on every render was waste.
+  const handleCopy = () => navigator.clipboard.writeText(segments.map((s) => s.text).join('\n'))
 
   // The backend knows the job's folder; let it open it directly so we never
   // have to string-manipulate paths (Windows separators, trailing slashes…).
@@ -1623,7 +1695,7 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
                   <Chip
                     size="small"
                     icon={<FiberManualRecordIcon />}
-                    label={formatClock(recordedSeconds)}
+                    label={<StopwatchText sw={recClock} />}
                     color={recClock.since !== null ? 'error' : 'default'}
                     variant={recClock.since !== null ? 'filled' : 'outlined'}
                     sx={{ fontFamily: 'ui-monospace, monospace' }}
@@ -1634,7 +1706,7 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
                 <Tooltip title="已花費的轉錄時間（不含暫停）">
                   <Chip
                     size="small"
-                    label={`⏱ ${formatClock(processingSeconds)}`}
+                    label={<>⏱ <StopwatchText sw={procClock} /></>}
                     variant="outlined"
                     sx={{ fontFamily: 'ui-monospace, monospace' }}
                   />
@@ -1662,8 +1734,8 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
                 sx={{ display: 'block', mt: 0.5, fontFamily: 'ui-monospace, monospace' }}
               >
                 已轉錄 {formatClock(lastEnd)} / {formatClock(estimate.duration_seconds)}
-                （{(progress * 100).toFixed(0)}%） · 已花 {formatClock(processingSeconds)}
-                {' '}· 剩餘 ~{formatDuration(remainingEta)}
+                （{(progress * 100).toFixed(0)}%） · 已花 <StopwatchText sw={procClock} />
+                {' '}· 剩餘 ~<EtaText estimate={estimate} lastEnd={lastEnd} procClock={procClock} />
               </Typography>
             </Box>
           )}
@@ -1773,7 +1845,7 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
                   : '（啟動中，模型載入後會開始監聽）'}
           {(recClock.since !== null || recClock.accum > 0) && (
             <Box sx={{ mt: 0.5 }}>
-              ⏱️ 總錄製時間：<strong style={{ fontFamily: 'ui-monospace, monospace' }}>{formatClock(recordedSeconds)}</strong>
+              ⏱️ 總錄製時間：<strong style={{ fontFamily: 'ui-monospace, monospace' }}><StopwatchText sw={recClock} /></strong>
               {waitingReconnect && '（斷線中，暫停計時）'}
             </Box>
           )}
@@ -1829,7 +1901,9 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
       {info && (
         <Alert severity="success" variant="outlined">
           語言：{info.language}（{(info.language_probability * 100).toFixed(0)}%） · 時長：{formatDuration(info.duration)} · 段落：{segments.length}
-          {estimate && isActive && ` · 進度：${(progress * 100).toFixed(0)}% · 剩餘：~${formatDuration(remainingEta)}`}
+          {estimate && isActive && (
+            <> · 進度：{(progress * 100).toFixed(0)}% · 剩餘：~<EtaText estimate={estimate} lastEnd={lastEnd} procClock={procClock} /></>
+          )}
         </Alert>
       )}
 
@@ -1844,6 +1918,22 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
             overflowY: 'auto',
             fontSize: 15,
             lineHeight: 1.8,
+            // Row styling lives here once, so rows can be bare elements.
+            '& .seg-block': {
+              // Off-screen blocks skip layout and paint; `auto` remembers each
+              // block's real height once rendered, so scrolling stays steady.
+              contentVisibility: 'auto',
+              containIntrinsicSize: 'auto 1600px',
+            },
+            '& .seg': { display: 'flex', gap: 1.5, py: 0.5 },
+            '& .seg-ts': {
+              typography: 'caption',
+              color: 'text.secondary',
+              fontFamily: 'ui-monospace, monospace',
+              mt: '4px',
+              flexShrink: 0,
+            },
+            '& .seg-text': { typography: 'body1', flex: 1, minWidth: 0, overflowWrap: 'anywhere' },
           }}
         >
           {segments.length === 0 && (
@@ -1851,18 +1941,7 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
               尚無內容
             </Typography>
           )}
-          {segments.map((s, i) => (
-            <Stack key={i} direction="row" spacing={1.5} sx={{ py: 0.5 }}>
-              <Typography
-                variant="caption"
-                color="text.secondary"
-                sx={{ fontFamily: 'ui-monospace, monospace', mt: '4px', flexShrink: 0 }}
-              >
-                [{formatTs(s.start)}]
-              </Typography>
-              <Typography sx={{ flex: 1 }}>{s.text}</Typography>
-            </Stack>
-          ))}
+          <TranscriptList segments={segments} />
           {status === 'paused' && (
             <Typography color="text.secondary" sx={{ pt: 1, fontStyle: 'italic' }}>已暫停</Typography>
           )}
@@ -1873,4 +1952,4 @@ function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
       </Card>
     </Stack>
   )
-}
+})

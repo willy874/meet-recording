@@ -197,6 +197,64 @@ def web_ok(port: int) -> bool:
     return False
 
 
+# Inputs whose change means the production bundle in frontend/dist is stale.
+_FRONTEND_BUILD_INPUTS = ("src", "public", "index.html", "package.json", "package-lock.json",
+                          "vite.config.ts", "tsconfig.json", "tsconfig.app.json")
+
+
+def _newest_mtime(paths: Iterator[Path]) -> float:
+    newest = 0.0
+    for p in paths:
+        if p.is_dir():
+            for f in p.rglob("*"):
+                if f.is_file():
+                    newest = max(newest, f.stat().st_mtime)
+        elif p.is_file():
+            newest = max(newest, p.stat().st_mtime)
+    return newest
+
+
+def ensure_frontend_build(console: Console) -> bool:
+    """Make sure frontend/dist holds a production build of the current source.
+
+    The backend serves this bundle as the web UI. Production matters: React's
+    development build (what Vite's dev server ships) records a performance
+    entry for nearly every re-render, which grew the browser by gigabytes
+    during long live jobs. Rebuilds only when a source file is newer than the
+    last build, so this is a quick stat walk on most launches.
+    """
+    index = FRONTEND_DIR / "dist" / "index.html"
+    built_at = index.stat().st_mtime if index.is_file() else 0.0
+    newest_src = _newest_mtime(FRONTEND_DIR / name for name in _FRONTEND_BUILD_INPUTS)
+    if built_at and built_at >= newest_src:
+        return True
+    vite_bin = FRONTEND_DIR / "node_modules" / ".bin" / "vite"
+    if not vite_bin.exists():
+        hint = "run `npm install` in frontend/ (or the /init skill)"
+        if built_at:
+            console.print(f"[yellow]frontend build is out of date but can't rebuild — {hint}; serving the old build[/yellow]")
+            return True
+        console.print(f"[red]frontend not built and node_modules missing — {hint}[/red]")
+        return False
+    console.print("[dim]building web UI (production) …[/dim]")
+    # `vite build` alone, not `npm run build`: type errors are for whoever
+    # edits the frontend (tsc -b / the editor), not a reason to refuse to
+    # launch the app.
+    r = subprocess.run([str(vite_bin), "build"], cwd=str(FRONTEND_DIR),
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        tail = "\n".join((r.stderr or r.stdout).strip().splitlines()[-15:])
+        console.print(f"[red]frontend build failed:[/red]\n{tail}")
+        return built_at > 0  # an older build still beats no UI
+    console.print("[green]web UI built[/green]")
+    return True
+
+
+def web_url_for(args) -> str:
+    """Where the web UI lives: the backend itself, or Vite under --dev."""
+    return f"http://localhost:{args.web_port if args.dev else args.port}"
+
+
 def spawn_frontend(port: int, backend_port: int, console: Console) -> Optional[subprocess.Popen]:
     if not FRONTEND_DIR.exists():
         console.print(f"[yellow]frontend dir not found: {FRONTEND_DIR}[/yellow]")
@@ -390,6 +448,10 @@ def _ensure_servers(args, host: str, port: int, console: Console, children: list
     """Start backend (and optionally frontend). Returns exit-code on failure or None on success."""
     outputs_dir = getattr(args, "outputs_dir", None)
     extra_env = getattr(args, "_extra_backend_env", None)
+    if args.web and not args.dev:
+        # Not fatal: file / live jobs work without the web UI, and the backend
+        # explains a missing build on the page itself.
+        ensure_frontend_build(console)
     if not health_ok(host, port):
         if args.no_autostart:
             console.print(f"[red]backend not reachable at {base_url(host, port)} (--no-autostart set)[/red]")
@@ -402,7 +464,7 @@ def _ensure_servers(args, host: str, port: int, console: Console, children: list
             return 2
     elif outputs_dir is not None:
         console.print(f"[yellow]backend already running on :{port} — --outputs-dir is ignored[/yellow]")
-    if args.web:
+    if args.web and args.dev:
         web_proc = spawn_frontend(args.web_port, port, console)
         if web_proc is not None:
             children.append(web_proc)
@@ -436,7 +498,7 @@ def run_serve(args, host: str, port: int) -> int:
         cleanup_servers()
         return rc
 
-    web_url = f"http://localhost:{args.web_port}" if args.web else None
+    web_url = web_url_for(args) if args.web else None
     effective_outputs = args.outputs_dir or (Path(p) if (p := fetch_outputs_dir(host, port)) else None)
     if args.json:
         print(json.dumps({
@@ -645,7 +707,7 @@ def run_human(args, host: str, port: int) -> int:
         return rc
 
     if args.web:
-        web_url = f"http://localhost:{args.web_port}"
+        web_url = web_url_for(args)
         _print_url_banner(
             console,
             backend=base_url(host, port),
@@ -863,7 +925,7 @@ def run_json(args, host: str, port: int) -> int:
             kill_group(p)
         return rc
     if args.web:
-        web_url = f"http://localhost:{args.web_port}"
+        web_url = web_url_for(args)
         print(json.dumps({"type": "web", "url": web_url}), flush=True)
         if args.open:
             _open_browser(web_url, console)
@@ -960,8 +1022,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Backend port (default {DEFAULT_PORT})")
     p.add_argument("--no-autostart", action="store_true", help="Do not auto-start backend if unreachable")
     p.add_argument("--json", action="store_true", help="Emit line-delimited JSON events (for scripting/AI)")
-    p.add_argument("--web", action="store_true", help="Also start the frontend dev server and print its URL")
-    p.add_argument("--web-port", type=int, default=DEFAULT_WEB_PORT, help=f"Frontend port (default {DEFAULT_WEB_PORT})")
+    p.add_argument("--web", action="store_true",
+                   help="Also bring up the web UI and print its URL (served by the backend from a "
+                        "production build of frontend/, rebuilt automatically when the source changed)")
+    p.add_argument("--dev", action="store_true",
+                   help="Serve the web UI from the Vite dev server on --web-port instead (hot reload, "
+                        "React development build — for frontend work only: it uses far more browser "
+                        "memory during long jobs). Implies --web.")
+    p.add_argument("--web-port", type=int, default=DEFAULT_WEB_PORT,
+                   help=f"Vite dev server port, used with --dev (default {DEFAULT_WEB_PORT})")
     p.add_argument("--open", action="store_true",
                    help="Open the web UI in the default browser once it's ready (implies --web).")
     p.add_argument("--serve", action="store_true",
@@ -986,7 +1055,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.outputs_dir is not None:
         args.outputs_dir = args.outputs_dir.expanduser().resolve()
         args.outputs_dir.mkdir(parents=True, exist_ok=True)
-    if args.open:
+    if args.open or args.dev:
         args.web = True
     # Default = isolated: every CLI invocation gets its own backend on a free
     # port (auto-incremented from --port) plus a private MEET_CONFIG_DIR so
@@ -1000,7 +1069,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 file=sys.stderr,
             )
         args.port = chosen_port
-        if args.web:
+        if args.dev:
             chosen_web = find_free_port(args.web_port)
             if chosen_web != args.web_port:
                 print(

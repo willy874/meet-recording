@@ -72,9 +72,9 @@ curl -s http://localhost:7001/api/health
 
 執行完畢後，給使用者一份簡短的「下一步」清單：
 
-1. 啟動 backend：`cd backend && ./run.sh`（預設 `http://localhost:7001`）
-2. 啟動 frontend：`cd frontend && npm run dev`（預設 `http://localhost:7002`）
-3. 開瀏覽器到 `http://localhost:7002` 測試上傳
+1. 啟動：在專案根目錄 `npm start`（自動 build 前端 production 版，backend 直接提供 Web UI）
+2. 開瀏覽器到 `http://localhost:7001` 測試上傳
+3. 要改前端才用 `npm run dev`（Vite 熱重載，`http://localhost:7002`）；日常轉錄不要用 dev server，React 開發版長時間轉錄會吃掉數 GB 瀏覽器記憶體
 4. 想用 CLI：`backend/meet-cli ./your-audio.mp3 -l zh`
 5. 想換模型：設定 `WHISPER_MODEL=large-v3`（細節見 `README.md`）
 

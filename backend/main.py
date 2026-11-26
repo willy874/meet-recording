@@ -26,7 +26,7 @@ from typing import AsyncIterator, Optional
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
 MODEL_SIZE = os.environ.get("WHISPER_MODEL", "large-v3")
 # Live jobs get their own default: large models run slower than real time on
@@ -1327,6 +1327,51 @@ def download_recording(job_id: str) -> FileResponse:
 
 def _404():
     raise HTTPException(404, "job not found")
+
+
+# --- Web UI (production build) --------------------------------------------
+# The backend serves the built frontend itself, so everyday use is a single
+# port and — crucially — React's production build. The Vite dev server ships
+# React's development build, which records a performance entry for nearly
+# every re-render and grew the tab by gigabytes over a long live job. Vite
+# (`meet-cli --dev`, `npm run dev`) remains for working on the frontend.
+#
+# Files are resolved per request, so `vite build` takes effect on the next
+# page load without restarting the backend.
+FRONTEND_DIST = Path(os.environ.get(
+    "MEET_FRONTEND_DIST", str(Path(__file__).resolve().parent.parent / "frontend" / "dist")))
+
+_NO_BUILD_HTML = """<!doctype html><meta charset="utf-8"><title>Meet · 逐字稿</title>
+<body style="font-family:system-ui,sans-serif;max-width:40rem;margin:4rem auto;line-height:1.6">
+<h2>前端尚未 build</h2>
+<p>找不到 <code>{dist}</code>。請在專案根目錄執行 <code>npm start</code>（或 <code>meet-cli --serve</code>，會自動 build），
+或手動 <code>cd frontend &amp;&amp; npx vite build</code> 後重新整理此頁。</p>
+<p>開發前端時請改用 <code>npm run dev</code>（Vite，<code>http://localhost:7002</code>）。</p>
+</body>"""
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def web_ui(path: str):
+    # Registered last, so every real API route has already had its chance;
+    # an unmatched /api/... stays a JSON 404 instead of becoming the SPA.
+    if path == "api" or path.startswith("api/"):
+        raise HTTPException(404, "not found")
+    root = FRONTEND_DIST.resolve()
+    index = root / "index.html"
+    if not index.is_file():
+        return HTMLResponse(_NO_BUILD_HTML.format(dist=root), status_code=503)
+    if path:
+        target = (root / path).resolve()
+        if target.is_file() and target.is_relative_to(root):
+            # Vite fingerprints everything under assets/, so it can be cached
+            # forever; anything else (favicon…) is revalidated.
+            immutable = target.parent == root / "assets"
+            return FileResponse(target, headers={
+                "Cache-Control": "public, max-age=31536000, immutable" if immutable else "no-cache",
+            })
+    # index.html (and any client-side route) must never be cached, or a new
+    # build would keep loading the previous build's asset names.
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
 
 # Last, once everything it references (Job, _TERMINAL_STATUSES…) exists.

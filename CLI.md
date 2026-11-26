@@ -50,6 +50,9 @@ inside the venv.
 | `--label TEXT`         | none        | Live mode: display label for the job in the frontend.        |
 | `--serve`              | off         | Servers-only mode: start backend (and frontend) and let the web UI drive everything. No `file`, `--live`, or upload from CLI; the CLI just keeps the servers alive until Ctrl-C. |
 | `--outputs-dir DIR`    | `<repo>/outputs` | Directory the backend writes transcript outputs into. Sets `MEET_OUTPUTS_DIR` for the spawned backend. Only takes effect when this CLI starts the backend itself (not when attaching to a pre-running one). |
+| `--web`                | off (on with `--serve`) | Also bring up the web UI. The backend serves a production build of `frontend/` on its own port (`http://localhost:<port>`), rebuilding it first when the source is newer than `frontend/dist/`. |
+| `--dev`                | off         | Serve the web UI from the Vite dev server on `--web-port` instead (hot reload). Ships React's development build, which uses gigabytes of browser memory over long jobs — frontend work only. Implies `--web`. |
+| `--web-port PORT`      | `7002`      | Vite dev server port, used with `--dev`. Overrides env `MEET_WEB_PORT`. |
 | `--open`               | off         | Open the web UI in the default browser once it's ready. Implies `--web`. |
 
 ### Environment variables
@@ -212,10 +215,13 @@ meet-cli ./meeting.mp3 -o meeting.txt
 # Force Simplified Chinese.
 meet-cli ./meeting.mp3 -l zh-CN
 
-# Servers-only: start backend + frontend and let the browser drive jobs.
-# Frontend opens at http://localhost:7002 by default.
+# Servers-only: start the backend (which also serves the web UI) and let the
+# browser drive jobs. Web UI is at the backend URL, http://localhost:7001 by default.
 meet-cli --serve --outputs-dir ./outputs
-meet-cli --serve --outputs-dir ~/Desktop/transcripts --web-port 5173 --json
+meet-cli --serve --outputs-dir ~/Desktop/transcripts --json
+
+# Working on the frontend: Vite dev server with hot reload on :7002.
+meet-cli --serve --dev
 
 # Open the browser automatically once everything is up.
 meet-cli --serve --outputs-dir ./outputs --open
