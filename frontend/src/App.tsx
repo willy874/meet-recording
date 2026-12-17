@@ -35,6 +35,10 @@ type JobSummary = {
   progress: number; error: string | null;
   live?: boolean; listen_url?: string | null;
   model?: string;
+  // false: an OBS job that only records (no transcript).
+  transcribe?: boolean;
+  // Set on a job that transcribes another job's recording.
+  source_job_id?: string | null;
 }
 type ModelInfo = {
   id: string; params: string; size: string; note: string;
@@ -136,6 +140,13 @@ export default function App() {
     } catch { /* ignore */ }
   }, [])
 
+  // Jump to another job from inside JobDetail (e.g. the transcription it just
+  // started). Stable identity, since JobDetail is memoized.
+  const openJob = useCallback((id: string) => {
+    refreshJobs()
+    setSelected(id)
+  }, [refreshJobs])
+
   const handleMissing = useCallback(
     () => setSelected((cur) => (cur === selected ? null : cur)),
     [selected],
@@ -204,6 +215,7 @@ export default function App() {
                   key={selected}
                   jobId={selected}
                   onChange={refreshJobs}
+                  onOpenJob={openJob}
                   // Deleted from another tab or the CLI, or the backend restarted.
                   onMissing={handleMissing}
                   onCancelPendingChange={setCancelPending}
@@ -429,7 +441,7 @@ function Sidebar({ jobs, selected, onSelect, onRefresh, onDeleted }: {
             sx={{ flex: 1 }}
             onClick={() => onSelect(null)}
           >
-            新轉錄
+            新任務
           </Button>
           <Tooltip title="重新整理">
             <IconButton onClick={onRefresh}><RefreshIcon /></IconButton>
@@ -477,9 +489,15 @@ function Sidebar({ jobs, selected, onSelect, onRefresh, onDeleted }: {
                     <Box component="span" sx={{ display: 'flex', gap: 0.75, fontSize: 11 }}>
                       <span>{j.status}</span>
                       <span>·</span>
-                      <span>{(j.progress * 100).toFixed(0)}%</span>
-                      <span>·</span>
-                      <span>{j.segment_count} 段</span>
+                      {j.transcribe === false ? (
+                        <span>🎬 只錄影</span>
+                      ) : (
+                        <>
+                          <span>{(j.progress * 100).toFixed(0)}%</span>
+                          <span>·</span>
+                          <span>{j.segment_count} 段</span>
+                        </>
+                      )}
                     </Box>
                   }
                   slotProps={{
@@ -514,6 +532,8 @@ type NewJobPrefs = {
   listenUrl: string
   chunkSeconds: number
   label: string
+  // OBS tab: false = record only, no live transcript.
+  liveTranscribe: boolean
   record: boolean
   recordKind: 'audio' | 'video'
   recordAudioFormat: 'm4a' | 'mp3' | 'wav'
@@ -534,6 +554,7 @@ const NEWJOB_DEFAULTS: NewJobPrefs = {
   listenUrl: 'tcp://0.0.0.0:9999?listen=1',
   chunkSeconds: DEFAULT_CHUNK_SECONDS,
   label: '',
+  liveTranscribe: true,
   record: false,
   recordKind: 'audio',
   recordAudioFormat: 'm4a',
@@ -736,6 +757,7 @@ function NewJob({ onCreated, defaultOutputsDir }: {
   const [listenUrl, setListenUrl] = useState(initial.listenUrl)
   const [chunkSeconds, setChunkSeconds] = useState(initial.chunkSeconds)
   const [label, setLabel] = useState(initial.label)
+  const [liveTranscribe, setLiveTranscribe] = useState(initial.liveTranscribe)
   const [record, setRecord] = useState(initial.record)
   const [recordKind, setRecordKind] = useState<'audio' | 'video'>(initial.recordKind)
   const [recordAudioFormat, setRecordAudioFormat] = useState<'m4a' | 'mp3' | 'wav'>(initial.recordAudioFormat)
@@ -854,13 +876,18 @@ function NewJob({ onCreated, defaultOutputsDir }: {
   const persistPrefs = () => {
     const prefs: NewJobPrefs = {
       mode, language, model: fileModel, liveModel, vad, listenUrl, chunkSeconds, label,
-      record, recordKind, recordAudioFormat, recordVideoFormat,
+      liveTranscribe, record, recordKind, recordAudioFormat, recordVideoFormat,
       outputDir, rev: NEWJOB_PREFS_REV,
     }
     try { localStorage.setItem(NEWJOB_PREFS_KEY, JSON.stringify(prefs)) } catch { /* ignore quota */ }
   }
 
-  const selectedModel = models.find((m) => m.id === model) ?? null
+  // An OBS job that only records loads no model, so every transcription
+  // setting (model, language, VAD, chunk size) is hidden and not sent.
+  const recordOnly = mode === 'live' && !liveTranscribe
+  // Record-only always records — that's the whole job.
+  const willRecord = record || recordOnly
+  const selectedModel = recordOnly ? null : models.find((m) => m.id === model) ?? null
   // A chunk must finish transcribing before the next one arrives. Models
   // slower than real time can't win that race at any chunk size, so they get
   // a hard warning; the rest just need a chunk long enough to amortize their
@@ -913,13 +940,16 @@ function NewJob({ onCreated, defaultOutputsDir }: {
     setSubmitting(true); setError(null)
     const form = new FormData()
     form.append('listen_url', listenUrl)
-    if (language) form.append('language', language)
-    if (model) form.append('model', model)
-    form.append('vad', vad ? 'true' : 'false')
-    form.append('chunk_seconds', String(chunkSeconds))
+    form.append('transcribe', recordOnly ? 'false' : 'true')
+    if (!recordOnly) {
+      if (language) form.append('language', language)
+      if (model) form.append('model', model)
+      form.append('vad', vad ? 'true' : 'false')
+      form.append('chunk_seconds', String(chunkSeconds))
+    }
     if (label) form.append('label', label)
-    form.append('record', record ? 'true' : 'false')
-    if (record) {
+    form.append('record', willRecord ? 'true' : 'false')
+    if (willRecord) {
       form.append('record_kind', recordKind)
       form.append('record_format', recordKind === 'audio' ? recordAudioFormat : recordVideoFormat)
     }
@@ -951,7 +981,7 @@ function NewJob({ onCreated, defaultOutputsDir }: {
   return (
     <Card>
       <CardContent>
-        <Typography variant="h5" sx={{ mb: 2 }}>新轉錄任務</Typography>
+        <Typography variant="h5" sx={{ mb: 2 }}>新任務</Typography>
 
         <Tabs
           value={mode}
@@ -959,7 +989,7 @@ function NewJob({ onCreated, defaultOutputsDir }: {
           sx={{ mb: 3, '& .MuiTabs-indicator': { height: 3, borderRadius: 3 } }}
         >
           <Tab value="file" label="檔案上傳" />
-          <Tab value="live" label="OBS 直播" />
+          <Tab value="live" label="OBS 錄製" />
         </Tabs>
 
         {mode === 'file' ? (
@@ -1034,6 +1064,29 @@ function NewJob({ onCreated, defaultOutputsDir }: {
           </Box>
         ) : (
           <Stack spacing={2} sx={{ mb: 2 }}>
+            <Box>
+              <ToggleButtonGroup
+                size="small"
+                exclusive
+                color="primary"
+                value={liveTranscribe ? 'transcribe' : 'record'}
+                onChange={(_, v) => {
+                  if (!v) return
+                  const next = v === 'transcribe'
+                  setLiveTranscribe(next)
+                  // "Only record" is almost always about keeping the video.
+                  if (!next) setRecordKind('video')
+                }}
+              >
+                <ToggleButton value="transcribe">錄製＋即時逐字稿</ToggleButton>
+                <ToggleButton value="record">只錄影（不轉逐字稿）</ToggleButton>
+              </ToggleButtonGroup>
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 0.75 }}>
+                {liveTranscribe
+                  ? '邊收 OBS 串流邊用 Whisper 轉字幕；可勾選同步保留原始檔。'
+                  : '只把 OBS 串流存成檔案，不載入模型、不吃 CPU。錄完可在任務頁選模型（例如較準的 large-v3）轉成逐字稿。'}
+              </Typography>
+            </Box>
             <TextField
               label="監聽 URL"
               value={listenUrl}
@@ -1049,14 +1102,16 @@ function NewJob({ onCreated, defaultOutputsDir }: {
                 onChange={(e) => setLabel(e.target.value)}
                 sx={{ flex: 1 }}
               />
-              <TextField
-                label="chunk 秒數"
-                type="number"
-                value={chunkSeconds}
-                onChange={(e) => setChunkSeconds(Number(e.target.value) || DEFAULT_CHUNK_SECONDS)}
-                slotProps={{ htmlInput: { min: 2, max: 60 } }}
-                sx={{ width: 140 }}
-              />
+              {!recordOnly && (
+                <TextField
+                  label="chunk 秒數"
+                  type="number"
+                  value={chunkSeconds}
+                  onChange={(e) => setChunkSeconds(Number(e.target.value) || DEFAULT_CHUNK_SECONDS)}
+                  slotProps={{ htmlInput: { min: 2, max: 60 } }}
+                  sx={{ width: 140 }}
+                />
+              )}
             </Stack>
             {liveTooSlow && selectedModel && (
               <Alert
@@ -1095,13 +1150,17 @@ function NewJob({ onCreated, defaultOutputsDir }: {
                 </Typography>
               </Alert>
             )}
-            <FormControlLabel
-              control={
-                <Checkbox checked={record} onChange={(e) => setRecord(e.target.checked)} />
-              }
-              label="同步保留原始檔（存到 outputs/）"
-            />
-            {record && (
+            {recordOnly ? (
+              <Typography variant="subtitle2">錄製格式</Typography>
+            ) : (
+              <FormControlLabel
+                control={
+                  <Checkbox checked={record} onChange={(e) => setRecord(e.target.checked)} />
+                }
+                label="同步保留原始檔（存到 outputs/）"
+              />
+            )}
+            {willRecord && (
               <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, gap: 2, alignItems: { sm: 'center' } }}>
                 <ToggleButtonGroup
                   size="small"
@@ -1147,7 +1206,7 @@ function NewJob({ onCreated, defaultOutputsDir }: {
                 <strong>OBS 端</strong>：設定 → 輸出 → 模式：進階 → 錄製 → 類型：<strong>自訂輸出 (FFmpeg)</strong> →
                 FFmpeg 輸出類型：<strong>輸出到 URL</strong> → URL 填 <code>tcp://127.0.0.1:9999</code>
                 （<em>不要</em>加 <code>?listen=1</code>），容器格式選 <code>mpegts</code>。<br />
-                順序：先在這裡按「開始監聽」，再去 OBS 開始錄製。
+                順序：先在這裡按「{recordOnly ? '開始錄影' : '開始監聽'}」，再去 OBS 開始錄製。
               </Typography>
             </Alert>
           </Stack>
@@ -1190,7 +1249,7 @@ function NewJob({ onCreated, defaultOutputsDir }: {
           </Stack>
         </Stack>
 
-        <Stack
+        {!recordOnly && <Stack
           direction={{ xs: 'column', sm: 'row' }}
           spacing={2}
           useFlexGap
@@ -1234,7 +1293,7 @@ function NewJob({ onCreated, defaultOutputsDir }: {
             label="VAD（過濾靜音）"
             sx={{ whiteSpace: 'nowrap' }}
           />
-        </Stack>
+        </Stack>}
 
         <ModelManager
           open={manageOpen}
@@ -1275,7 +1334,7 @@ function NewJob({ onCreated, defaultOutputsDir }: {
             )}
           </Alert>
         )}
-        {selectedModel?.cached && <Box sx={{ mb: 1.5 }} />}
+        {(selectedModel?.cached || recordOnly) && <Box sx={{ mb: 1.5 }} />}
 
         {mode === 'file' ? (
           <Button
@@ -1291,9 +1350,10 @@ function NewJob({ onCreated, defaultOutputsDir }: {
             variant="contained"
             onClick={handleStartLive}
             disabled={!listenUrl || submitting}
-            startIcon={<VideocamIcon />}
+            startIcon={recordOnly ? <FiberManualRecordIcon /> : <VideocamIcon />}
+            color={recordOnly ? 'error' : 'primary'}
           >
-            開始監聽
+            {recordOnly ? '開始錄影（只錄不轉）' : '開始監聽'}
           </Button>
         )}
 
@@ -1469,9 +1529,10 @@ const TranscriptList = memo(function TranscriptList({ segments }: { segments: Se
   return <>{blocks}</>
 })
 
-const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancelPendingChange }: {
+const JobDetail = memo(function JobDetail({ jobId, onChange, onOpenJob, onMissing, onCancelPendingChange }: {
   jobId: string
   onChange: () => void
+  onOpenJob: (id: string) => void
   onMissing: () => void
   onCancelPendingChange?: (pending: boolean) => void
 }) {
@@ -1489,6 +1550,11 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
   const [receiving, setReceiving] = useState<boolean>(false)
   const [recordPath, setRecordPath] = useState<string | null>(null)
   const [recordKind, setRecordKind] = useState<'audio' | 'video' | null>(null)
+  // false: OBS record-only job — no transcript, offer to transcribe the file instead.
+  const [transcribe, setTranscribe] = useState<boolean>(true)
+  const [sourceJobId, setSourceJobId] = useState<string | null>(null)
+  // Measured by the backend (ffprobe) once the recording is final.
+  const [recordingSeconds, setRecordingSeconds] = useState<number | null>(null)
   // Live-only: the stream dropped and the worker is holding the port open for
   // OBS to reconnect, and how far whisper is behind the incoming audio.
   const [waitingReconnect, setWaitingReconnect] = useState<boolean>(false)
@@ -1524,6 +1590,9 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
       setListenUrl(j.listen_url || null)
       setRecordPath(j.record_path || null)
       setRecordKind(j.record_kind || null)
+      setTranscribe(j.transcribe !== false)
+      setSourceJobId(j.source_job_id || null)
+      setRecordingSeconds(typeof j.recording_seconds === 'number' ? j.recording_seconds : null)
       setOutputPath(j.output_path || null)
     }).catch((e: Error) => {
       if (e.name !== 'AbortError') setError(e.message)
@@ -1712,6 +1781,7 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
                   />
                 </Tooltip>
               )}
+              {!transcribe && <Chip size="small" variant="outlined" label="只錄影" />}
               <Chip
                 label={status}
                 color={statusColor(status) as 'primary' | 'success' | 'error' | 'warning' | 'default'}
@@ -1778,9 +1848,11 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
                   : (live ? '停止監聽' : '終止')}
               </Button>
             )}
-            <Button startIcon={<ContentCopyIcon />} onClick={handleCopy} disabled={!segments.length}>
-              複製全文
-            </Button>
+            {transcribe && (
+              <Button startIcon={<ContentCopyIcon />} onClick={handleCopy} disabled={!segments.length}>
+                複製全文
+              </Button>
+            )}
             <Tooltip title={jobDir ?? ''}>
               <span>
                 <Button startIcon={<FolderOpenIcon />} onClick={openJobDir} disabled={!jobDir || openingDir}>
@@ -1788,15 +1860,17 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
                 </Button>
               </span>
             </Tooltip>
-            <Button
-              component="a"
-              href={`/api/jobs/${jobId}/output`}
-              download
-              startIcon={<DownloadIcon />}
-              disabled={status !== 'done' && segments.length === 0}
-            >
-              下載 .md
-            </Button>
+            {transcribe && (
+              <Button
+                component="a"
+                href={`/api/jobs/${jobId}/output`}
+                download
+                startIcon={<DownloadIcon />}
+                disabled={status !== 'done' && segments.length === 0}
+              >
+                下載 .md
+              </Button>
+            )}
             {recordPath && (
               <Button
                 component="a"
@@ -1809,6 +1883,14 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
               </Button>
             )}
           </Stack>
+          {sourceJobId && (
+            <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1.5 }}>
+              由錄影任務轉出：
+              <Button size="small" onClick={() => onOpenJob(sourceJobId)} sx={{ minWidth: 0, py: 0 }}>
+                {sourceJobId}
+              </Button>
+            </Typography>
+          )}
         </CardContent>
       </Card>
 
@@ -1827,7 +1909,7 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
 
       {live && (
         <Alert severity="info" icon={<VideocamIcon />}>
-          🔴 直播模式 · 監聽：<code>{listenUrl}</code>{' '}
+          {transcribe ? '🔴 直播模式' : '🎬 只錄影模式（不轉逐字稿）'} · 監聽：<code>{listenUrl}</code>{' '}
           {!isActive
             ? status === 'error'
               ? '（❌ 串流異常已結束）'
@@ -1839,14 +1921,14 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
             : waitingReconnect
               ? '（⏳ OBS 已中斷，監聽埠仍開著，等待重新連線…）'
               : receiving
-                ? '（🎧 已接收到 OBS 音訊串流）'
+                ? (transcribe ? '（🎧 已接收到 OBS 音訊串流）' : '（🎬 錄影中，已接收到 OBS 串流）')
                 : listening
                   ? '（已就緒，等待 OBS 連入或音訊…）'
-                  : '（啟動中，模型載入後會開始監聽）'}
+                  : transcribe ? '（啟動中，模型載入後會開始監聽）' : '（啟動中…）'}
           {(recClock.since !== null || recClock.accum > 0) && (
             <Box sx={{ mt: 0.5 }}>
               ⏱️ 總錄製時間：<strong style={{ fontFamily: 'ui-monospace, monospace' }}><StopwatchText sw={recClock} /></strong>
-              {waitingReconnect && '（斷線中，暫停計時）'}
+              {isActive && waitingReconnect && '（斷線中，暫停計時）'}
             </Box>
           )}
           {reconnects > 0 && (
@@ -1854,7 +1936,9 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
           )}
           {recordPath && (
             <Box sx={{ mt: 0.5 }}>
-              {recordKind === 'audio' ? '🎙️ 同步錄音' : '🎬 同步錄影'}：<code>{recordPath}</code>
+              {recordKind === 'audio'
+                ? (transcribe ? '🎙️ 同步錄音' : '🎙️ 錄音檔')
+                : (transcribe ? '🎬 同步錄影' : '🎬 錄影檔')}：<code>{recordPath}</code>
             </Box>
           )}
         </Alert>
@@ -1864,7 +1948,7 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
           <CardContent sx={{ py: 1.5, '&:last-child': { pb: 1.5 } }}>
             <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, mb: 0.5 }}>
               <Typography variant="caption" color="text.secondary">
-                收音監測 · 進到 whisper 的音訊波形（最近 24 秒）
+                收音監測 · {transcribe ? '進到 whisper 的音訊波形' : '串流的音訊波形'}（最近 24 秒）
               </Typography>
               <Chip
                 size="small"
@@ -1879,7 +1963,7 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
       )}
       {live && isActive && audioSilent && (
         <Alert severity="error" variant="outlined">
-          🔇 串流有進來，但音訊全是靜音——這段時間的逐字稿會是空的。
+          🔇 串流有進來，但音訊全是靜音——{transcribe ? '這段時間的逐字稿會是空的' : '錄下來的這段會沒有聲音'}。
           常見原因：OBS 的音訊來源停止供應樣本（macOS 的螢幕／應用程式音訊擷取在
           輸出裝置變更時會這樣，例如剛接上耳機），或來源被靜音／推錯軌。
           處理方式：對 OBS 該音訊來源按右鍵 →「屬性」→「確定」重建擷取，不必重開 OBS。
@@ -1907,7 +1991,16 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
         </Alert>
       )}
 
-      <Card>
+      {recordPath && TERMINAL_STATUSES.includes(status) && (
+        <TranscribeRecordingPanel
+          jobId={jobId}
+          recordOnly={!transcribe}
+          durationSeconds={recordingSeconds ?? recClock.accum}
+          onOpenJob={onOpenJob}
+        />
+      )}
+
+      {transcribe && <Card>
         <Box
           ref={transcriptRef}
           onScroll={handleScroll}
@@ -1949,7 +2042,151 @@ const JobDetail = memo(function JobDetail({ jobId, onChange, onMissing, onCancel
             <Typography color="text.secondary" sx={{ pt: 1, fontStyle: 'italic' }}>轉錄中…</Typography>
           )}
         </Box>
-      </Card>
+      </Card>}
     </Stack>
   )
 })
+
+/**
+ * Turn a finished job's recording into a transcript, as a new file job.
+ *
+ * The follow-up to a record-only OBS job; on a live job that also transcribed,
+ * it re-transcribes the recording with a model too slow for live mode.
+ */
+function TranscribeRecordingPanel({ jobId, recordOnly, durationSeconds, onOpenJob }: {
+  jobId: string
+  recordOnly: boolean
+  durationSeconds: number
+  onOpenJob: (id: string) => void
+}) {
+  const [models, setModels] = useState<ModelInfo[]>([])
+  const [model, setModel] = useState('')
+  const [language, setLanguage] = useState(() => loadNewJobPrefs().language)
+  const [derived, setDerived] = useState<JobSummary[]>([])
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  // Record-only jobs exist to be transcribed, so the panel is always open
+  // for them; for live jobs it's an optional extra behind a button.
+  const [expandedByUser, setExpanded] = useState(false)
+  const expanded = recordOnly || expandedByUser
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    ;(async () => {
+      try {
+        const [mr, jr] = await Promise.all([
+          fetch('/api/models', { signal: ctrl.signal }),
+          fetch('/api/jobs', { signal: ctrl.signal }),
+        ])
+        if (mr.ok) {
+          const data = await mr.json()
+          setModels(data.models ?? [])
+          // The file-transcription default (large-v3 unless overridden): a
+          // recording has no real-time constraint, so the accurate one fits.
+          setModel((cur) => cur || data.default || '')
+        }
+        if (jr.ok) {
+          const data = await jr.json()
+          setDerived((data.jobs as JobSummary[]).filter((j) => j.source_job_id === jobId))
+        }
+      } catch { /* backend offline — the panel stays empty */ }
+    })()
+    return () => ctrl.abort()
+  }, [jobId])
+
+  const selected = models.find((m) => m.id === model) ?? null
+  const eta = (m: ModelInfo) => (durationSeconds > 0 ? formatDuration(durationSeconds * m.rtf) : null)
+
+  const start = async () => {
+    setSubmitting(true); setError(null)
+    const form = new FormData()
+    if (model) form.append('model', model)
+    if (language) form.append('language', language)
+    try {
+      const r = await fetch(`/api/jobs/${jobId}/transcribe`, { method: 'POST', body: form })
+      const data = await r.json().catch(() => ({}))
+      if (!r.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : `HTTP ${r.status}`)
+      onOpenJob(data.id)
+    } catch (e) {
+      setError((e as Error).message)
+      setSubmitting(false)
+    }
+  }
+
+  if (!expanded) {
+    return (
+      <Box>
+        <Button size="small" startIcon={<PlayArrowIcon />} onClick={() => setExpanded(true)}>
+          用其他模型重新轉錄錄影…
+        </Button>
+      </Box>
+    )
+  }
+
+  return (
+    <Card variant="outlined">
+      <CardContent>
+        <Typography variant="subtitle1" sx={{ fontWeight: 500, mb: 0.5 }}>
+          {recordOnly ? '把錄影轉成逐字稿' : '用其他模型重新轉錄錄影'}
+        </Typography>
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {recordOnly
+            ? '錄影已存好。選一個模型，會建立一個轉檔案的任務，逐字稿存到同一個資料夾的 transcript.md。'
+            : '直播時為了跟上串流只能用小模型；錄影存好後可以用較準的模型再轉一次，存成 transcript.<模型>.md，原本的逐字稿保留。'}
+          {durationSeconds > 0 && ` 錄影長度約 ${formatDuration(durationSeconds)}。`}
+        </Typography>
+        <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} useFlexGap sx={{ flexWrap: 'wrap', alignItems: { sm: 'center' } }}>
+          <FormControl size="small" sx={{ minWidth: 300 }} disabled={models.length === 0}>
+            <InputLabel>模型</InputLabel>
+            <Select label="模型" value={models.length ? model : ''} onChange={(e) => setModel(e.target.value)}>
+              {models.map((m) => (
+                <MenuItem key={m.id} value={m.id}>
+                  {m.id} · {m.note}
+                  {eta(m) && ` · 約 ${eta(m)}`}
+                  {m.cached ? '' : `（未下載 ${m.size}）`}
+                </MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+          <FormControl size="small" sx={{ minWidth: 160 }}>
+            <InputLabel>語言</InputLabel>
+            <Select label="語言" value={language} onChange={(e) => setLanguage(e.target.value)}>
+              <MenuItem value="zh-TW">繁體中文</MenuItem>
+              <MenuItem value="zh-CN">简体中文</MenuItem>
+              <MenuItem value="en">English</MenuItem>
+              <MenuItem value="ja">日本語</MenuItem>
+              <MenuItem value="ko">한국어</MenuItem>
+              <MenuItem value="auto">自動偵測</MenuItem>
+            </Select>
+          </FormControl>
+          <Button variant="contained" startIcon={<PlayArrowIcon />} onClick={start} disabled={!model || submitting}>
+            {submitting ? '建立中…' : '轉成逐字稿'}
+          </Button>
+        </Stack>
+        {selected && !selected.cached && (
+          <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
+            第一次使用 {selected.id} 會先下載約 {selected.size} 的權重，任務會先停在開頭一段時間。
+          </Typography>
+        )}
+        {derived.length > 0 && (
+          <Box sx={{ mt: 2 }}>
+            <Typography variant="caption" color="text.secondary">已從這份錄影建立的逐字稿任務：</Typography>
+            <Stack direction="row" spacing={1} useFlexGap sx={{ mt: 0.5, flexWrap: 'wrap' }}>
+              {derived.map((j) => (
+                <Chip
+                  key={j.id}
+                  size="small"
+                  label={`${j.model ?? ''} · ${j.status}`}
+                  color={statusColor(j.status) as 'primary' | 'success' | 'error' | 'warning' | 'default'}
+                  variant="outlined"
+                  onClick={() => onOpenJob(j.id)}
+                />
+              ))}
+            </Stack>
+          </Box>
+        )}
+        {error && <Alert severity="error" sx={{ mt: 2 }}>錯誤：{error}</Alert>}
+      </CardContent>
+    </Card>
+  )
+}

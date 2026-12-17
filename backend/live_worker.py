@@ -12,6 +12,11 @@ again), ``disconnected`` (the sender went away, waiting for it to come
 back), ``reconnected`` (a new sender connected) and ``warning`` (one chunk
 failed to transcribe; the session carries on).
 
+With ``"transcribe": false`` the worker only records: no model is loaded and
+no ``segment``/``info``/``backlog`` events are emitted. The PCM output is
+still read — it drives the level meter, the silence watchdog and the
+``receiving`` signal — but is discarded instead of buffered.
+
 Two things this worker must never do, both learned the hard way:
 
 1. **Never stop reading ffmpeg's PCM pipe.** Transcription is far slower
@@ -394,6 +399,7 @@ def main():
     record_path = config.get("record_path")  # optional path to mux a copy of the stream
     record_kind = config.get("record_kind", "video")  # "video" (stream-copy all) | "audio" (audio only)
     grace = float(config.get("reconnect_grace_seconds", RECONNECT_GRACE_SECONDS))
+    transcribe = bool(config.get("transcribe", True))
     # Whole samples only: an odd byte count would split an int16 in two.
     chunk_bytes = max(BYTES_PER_SAMPLE, int(BYTES_PER_SECOND * chunk_seconds) // BYTES_PER_SAMPLE * BYTES_PER_SAMPLE)
     max_backlog_bytes = int(BYTES_PER_SECOND * MAX_BACKLOG_SECONDS)
@@ -405,11 +411,13 @@ def main():
     signal.signal(signal.SIGINT, _on_term)
     watch_parent(signal.SIGINT)
 
-    try:
-        model = WhisperModel(model_size, device=device, compute_type=compute)
-    except Exception as exc:
-        emit({"type": "error", "message": f"model load failed: {exc}"})
-        sys.exit(1)
+    model: Optional[WhisperModel] = None
+    if transcribe:
+        try:
+            model = WhisperModel(model_size, device=device, compute_type=compute)
+        except Exception as exc:
+            emit({"type": "error", "message": f"model load failed: {exc}"})
+            sys.exit(1)
 
     whisper_lang, initial_prompt = resolve_language(language)
     info_emitted = False
@@ -424,7 +432,7 @@ def main():
     def transcribe_chunk(pcm: bytes, t0: float) -> None:
         nonlocal info_emitted
         pcm = pcm[: len(pcm) - len(pcm) % BYTES_PER_SAMPLE]
-        if not pcm:
+        if not pcm or model is None:
             return
         audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         if audio.size == 0:
@@ -488,6 +496,7 @@ def main():
                     "chunk_seconds": chunk_seconds,
                     "sample_rate": SAMPLE_RATE,
                     "record_path": rec_path,
+                    "transcribe": transcribe,
                 })
             reader = PcmReader(proc)
             # A fresh connection starts audible until proven otherwise; clear
@@ -518,7 +527,9 @@ def main():
                                 "attempt": attempt,
                                 "record_path": rec_path,
                             })
-                    buf.extend(data)
+                    # Record-only: the meter below is all the PCM is for.
+                    if transcribe:
+                        buf.extend(data)
                     # Before the transcribe loop below, which can block for
                     # many seconds — the meter must stay live while it does.
                     meter.feed(data)

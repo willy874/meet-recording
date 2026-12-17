@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Optional
@@ -420,6 +420,16 @@ class Job:
     chunk_seconds: float = DEFAULT_CHUNK_SECONDS
     record_path: Optional[str] = None
     record_kind: Optional[str] = None  # "audio" | "video"
+    # False for an OBS job that only records: no model is loaded and no
+    # transcript is written — the recording can be transcribed afterwards.
+    transcribe: bool = True
+    # Set on a job that transcribes another job's recording.
+    source_job_id: Optional[str] = None
+    # Whether `file_path` is ours to delete when the job ends: an upload's temp
+    # copy is, another job's recording is not.
+    delete_source: bool = True
+    # Extra recording files (reconnects) to join after `file_path` before transcribing.
+    extra_sources: list[str] = field(default_factory=list)
     saved_at: float = 0.0  # monotonic time of the last _save_job
     ffmpeg_log_count: int = 0
 
@@ -444,6 +454,8 @@ class Job:
             "record_path": self.record_path,
             "record_kind": self.record_kind,
             "output_path": self.output_path,
+            "transcribe": self.transcribe,
+            "source_job_id": self.source_job_id,
         }
 
 
@@ -488,7 +500,7 @@ LOGS_DIR = CONFIG_DIR / "logs"
 _PERSISTED_FIELDS = (
     "id", "filename", "output_path", "language", "vad", "beam_size", "model",
     "status", "created_at", "error", "live", "listen_url", "chunk_seconds",
-    "record_path", "record_kind",
+    "record_path", "record_kind", "transcribe", "source_job_id",
 )
 # Segments arrive continuously; between state changes, save at most this often.
 _SAVE_INTERVAL_SECONDS = 5.0
@@ -646,7 +658,10 @@ async def _run_worker(job: Job, script: Path, config: dict) -> None:
         job.status = "running"
         _emit_state(job)
 
-        with open(job.output_path, "w", encoding="utf-8") as out_fh:
+        # A record-only job writes no transcript: leaving an empty
+        # transcript.md behind would look like a transcription that found nothing.
+        out_cm = open(job.output_path, "w", encoding="utf-8") if job.transcribe else nullcontext()
+        with out_cm as out_fh:
             while True:
                 line = await loop.run_in_executor(_WORKER_IO_EXECUTOR, proc.stdout.readline)
                 if not line:
@@ -655,7 +670,7 @@ async def _run_worker(job: Job, script: Path, config: dict) -> None:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if event.get("type") == "segment":
+                if event.get("type") == "segment" and out_fh is not None:
                     out_fh.write(event["text"] + "\n")
                     out_fh.flush()
                 elif event.get("type") == "error":
@@ -703,6 +718,8 @@ def _worker_log_tail(job_id: str, lines: int = 8) -> str:
 
 async def _run_job(job: Job) -> None:
     try:
+        if job.extra_sources:
+            await _join_sources(job)
         # probe_duration spawns ffprobe synchronously — push it off-loop so it
         # never starves a parallel live job's SSE pump.
         duration = await asyncio.to_thread(probe_duration, job.file_path)
@@ -721,8 +738,48 @@ async def _run_job(job: Job) -> None:
             "model": job.model, "device": DEVICE, "compute": COMPUTE_TYPE,
         })
     finally:
+        if job.delete_source:
+            with suppress(OSError):
+                os.unlink(job.file_path)
+
+
+async def _join_sources(job: Job) -> None:
+    """Join a recording and its reconnect parts into one temp audio file.
+
+    A live job writes a new numbered file on every reconnect (see
+    live_worker.record_path_for), so its recording can be several files.
+    Only audio is kept — 16 kHz mono, which is all whisper reads anyway.
+    On success `file_path` becomes the temp file, which is ours to delete.
+    """
+    sources = [job.file_path, *job.extra_sources]
+    fd, tmp = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    for src in sources:
+        args += ["-i", src]
+    inputs = "".join(f"[{i}:a:0]" for i in range(len(sources)))
+    args += ["-filter_complex", f"{inputs}concat=n={len(sources)}:v=0:a=1[a]",
+             "-map", "[a]", "-ac", "1", "-ar", "16000", tmp]
+    _emit(job, {"type": "preparing", "message": f"合併 {len(sources)} 段錄影的音訊中…",
+                "sources": sources})
+    try:
+        proc = await asyncio.to_thread(
+            subprocess.run, args, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    except OSError as exc:
+        proc = None
+        detail = str(exc)
+    if proc is None or proc.returncode != 0:
         with suppress(OSError):
-            os.unlink(job.file_path)
+            os.unlink(tmp)
+        if proc is not None:
+            detail = (proc.stderr or "").strip()[-800:] or f"ffmpeg exited with code {proc.returncode}"
+        # Fall back to the first part alone rather than failing the job.
+        _emit(job, {"type": "warning",
+                    "message": f"無法合併重連後的錄影，只轉錄第一段：{detail}"})
+        return
+    job.file_path = tmp
+    job.delete_source = True
 
 
 async def _run_live_job(job: Job) -> None:
@@ -734,6 +791,7 @@ async def _run_live_job(job: Job) -> None:
         "chunk_seconds": job.chunk_seconds,
         "record_path": job.record_path,
         "record_kind": job.record_kind,
+        "transcribe": job.transcribe,
         "model": job.model, "device": DEVICE, "compute": COMPUTE_TYPE,
     })
 
@@ -1114,9 +1172,13 @@ async def create_live_job(
     record_kind: str = Form("audio"),
     record_format: str = Form("m4a"),
     output_dir: Optional[str] = Form(None),
+    transcribe: bool = Form(True),
 ) -> dict:
     listen_url = _normalize_listen_url(listen_url)
-    model_name = resolve_model(model, LIVE_MODEL_SIZE)
+    if not transcribe and not record:
+        raise HTTPException(400, "transcribe=false only records, so record must be true")
+    # A record-only job never loads a model; don't validate or show one.
+    model_name = resolve_model(model, LIVE_MODEL_SIZE) if transcribe else ""
     _check_beam_size(beam_size)
     # The worker slices the stream into chunk_seconds of PCM; zero or negative
     # would make that slicing loop spin forever on empty chunks.
@@ -1158,7 +1220,7 @@ async def create_live_job(
         record_path = str(job_file(job_dir, "recording", ext))
     job = Job(
         id=job_id,
-        filename=label or f"OBS Live · {listen_url}",
+        filename=label or (f"OBS Live · {listen_url}" if transcribe else f"OBS 錄影 · {listen_url}"),
         file_path="",
         output_path=str(job_file(job_dir, "transcript", "md")),
         language=language,
@@ -1170,6 +1232,7 @@ async def create_live_job(
         chunk_seconds=chunk_seconds,
         record_path=record_path,
         record_kind=kind if record else None,
+        transcribe=transcribe,
     )
     JOBS[job_id] = job
     _save_job(job)
@@ -1177,8 +1240,87 @@ async def create_live_job(
     return {
         "id": job_id, "listen_url": listen_url, "chunk_seconds": chunk_seconds,
         "record_path": record_path, "record_kind": job.record_kind,
-        "model": model_name, "recommended_chunk_seconds": live_chunk_hint(model_name),
+        "transcribe": transcribe,
+        "model": model_name or None,
+        "recommended_chunk_seconds": live_chunk_hint(model_name) if transcribe else None,
     }
+
+
+def recording_parts(record_path: str) -> list[str]:
+    """A live job's recording files in stream order: the first, then each reconnect's.
+
+    Mirrors live_worker.record_path_for: ``recording.mkv``, ``recording.2.mkv``, …
+    """
+    parts = [record_path] if Path(record_path).is_file() else []
+    root, ext = os.path.splitext(record_path)
+    n = 2
+    while Path(f"{root}.{n}{ext}").is_file():
+        parts.append(f"{root}.{n}{ext}")
+        n += 1
+    return parts
+
+
+def _fresh_transcript_path(job_dir: Path, model: str) -> Path:
+    """`transcript.md`, or — when the folder already has one — `transcript.{model}.md`, `-2`…"""
+    candidates = [job_dir / "transcript.md", job_dir / f"transcript.{model}.md"]
+    candidates += (job_dir / f"transcript.{model}-{n}.md" for n in range(2, 1000))
+    with _OUTPUTS_LOCK:
+        for path in candidates:
+            key = str(path)
+            busy = any(j.output_path == key and j.status not in _TERMINAL_STATUSES
+                       for j in list(JOBS.values()))
+            if not path.exists() and key not in _RESERVED_NAMES and not busy:
+                _RESERVED_NAMES.add(key)
+                return path
+    raise HTTPException(409, f"no free transcript file name left in {job_dir}")
+
+
+@app.post("/api/jobs/{job_id}/transcribe")
+async def transcribe_recording(
+    job_id: str,
+    model: Optional[str] = Form(None),
+    language: Optional[str] = Form(None),
+    vad: bool = Form(True),
+    beam_size: int = Form(5),
+) -> dict:
+    """Transcribe a finished job's recording into its own folder, as a new file job.
+
+    The usual follow-up to a record-only OBS job; also works to re-transcribe a
+    live job's recording with a larger model than live mode can keep up with.
+    """
+    src = JOBS.get(job_id) or _404()
+    if not src.record_path:
+        raise HTTPException(400, "this job has no recording to transcribe")
+    if src.status not in _TERMINAL_STATUSES:
+        raise HTTPException(409, "the recording is still being written; stop the job first")
+    parts = recording_parts(src.record_path)
+    if not parts:
+        raise HTTPException(404, f"recording not found: {src.record_path}")
+    model_name = resolve_model(model)
+    _check_beam_size(beam_size)
+    output_path = _fresh_transcript_path(Path(src.output_path).parent, model_name)
+
+    new_id = uuid.uuid4().hex[:12]
+    job = Job(
+        id=new_id,
+        filename=f"逐字稿 · {src.filename}",
+        file_path=parts[0],
+        output_path=str(output_path),
+        language=language if language is not None else src.language,
+        vad=vad,
+        beam_size=beam_size,
+        model=model_name,
+        record_path=src.record_path,
+        record_kind=src.record_kind,
+        source_job_id=src.id,
+        delete_source=False,
+        extra_sources=parts[1:],
+    )
+    JOBS[new_id] = job
+    _save_job(job)
+    _spawn(_run_job(job))
+    return {"id": new_id, "model": model_name, "output_path": str(output_path),
+            "sources": parts}
 
 
 @app.get("/api/jobs")
@@ -1192,7 +1334,14 @@ def get_job(job_id: str) -> dict:
     job = JOBS.get(job_id)
     if not job:
         raise HTTPException(404, "job not found")
-    return {**job.summary(), "estimate": job.estimate, "info": job.info, "segments": job.segments}
+    detail = {**job.summary(), "estimate": job.estimate, "info": job.info, "segments": job.segments}
+    if job.live and job.record_path and job.status in _TERMINAL_STATUSES:
+        # Real length of what was recorded (all reconnect parts), for the
+        # "transcribe this recording" ETA. Only once the files are final.
+        durations = [probe_duration(p) for p in recording_parts(job.record_path)]
+        known = [d for d in durations if d]
+        detail["recording_seconds"] = sum(known) if known else None
+    return detail
 
 
 @app.get("/api/jobs/{job_id}/events")

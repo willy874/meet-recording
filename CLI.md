@@ -48,6 +48,8 @@ inside the venv.
 | `--listen-url URL`     | `tcp://0.0.0.0:9999?listen=1` | Live mode: ffmpeg input URL. Supports any URL ffmpeg accepts as a listener (TCP/UDP MPEG-TS, SRT, …). Override via `MEET_LIVE_LISTEN_URL`. |
 | `--chunk-seconds N`    | `15`        | Live mode: rolling PCM chunk size fed to Whisper. Smaller = lower latency, more boundary errors. |
 | `--label TEXT`         | none        | Live mode: display label for the job in the frontend.        |
+| `--record FORMAT`      | none        | Live mode: also save the stream next to the transcript. Audio only: `m4a`, `mp3`, `wav`; video with audio: `mkv`, `mp4`, `ts`. |
+| `--no-transcribe`      | off         | Live mode: record only — no model is loaded and no transcript is written (implies `--record mkv` unless `--record` is given). Transcribe the recording afterwards from the web UI or `POST /api/jobs/{id}/transcribe`. |
 | `--serve`              | off         | Servers-only mode: start backend (and frontend) and let the web UI drive everything. No `file`, `--live`, or upload from CLI; the CLI just keeps the servers alive until Ctrl-C. |
 | `--outputs-dir DIR`    | `<repo>/outputs` | Directory the backend writes transcript outputs into. Sets `MEET_OUTPUTS_DIR` for the spawned backend. Only takes effect when this CLI starts the backend itself (not when attaching to a pre-running one). |
 | `--web`                | off (on with `--serve`) | Also bring up the web UI. The backend serves a production build of `frontend/` on its own port (`http://localhost:<port>`), rebuilding it first when the source is newer than `frontend/dist/`. |

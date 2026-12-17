@@ -11,6 +11,7 @@
 - 🗂 **檔案轉錄**：拖檔上傳，逐段 SSE 回傳；可暫停／繼續／中止；複製全文或下載 `.txt`
 - 🔴 **OBS 即時直播轉錄**：meet 跑 ffmpeg listener、OBS 推 TCP/UDP 過來，每 N 秒一段地轉
 - 🎬 **同步保留影片檔**：直播時可勾選同時把原串流 stream-copy 一份成 `mkv`/`mp4`/`ts`，**不重編、零 CPU 開銷**
+- ⏺ **只錄影、錄完再轉**：OBS 任務可選「只錄影（不轉逐字稿）」，錄影時不載入模型；錄完在任務頁選模型（例如 `large-v3`）把錄影轉成逐字稿
 - 📊 **收音監測**：直播時畫出進到 whisper 的音訊波形，串流有進來卻整段靜音會直接跳警告
 - 🧠 **多語言**：`zh-TW`／`zh-CN`／`zh`／`en`／`ja`／`ko` 等，或 `auto` 自動偵測；繁／簡會自動帶 initial prompt 偏好正確字形
 - 🖥 **CLI 一鍵啟動**：`./meet-cli --serve --open` 把 backend + frontend 拉起來、自動開瀏覽器
@@ -144,11 +145,14 @@ Vite 已將 `/api` proxy 到 `http://localhost:7001`，前端不需處理 CORS�
 
 #### B-1. meet 端
 
-1. 「+ 新轉錄」→ 切到「**OBS 直播**」分頁
-2. 「監聽 URL」維持預設 `tcp://0.0.0.0:9999?listen=1`（後端會自動補 `?listen=1`，少打也沒關係）
-3. 語言、chunk 秒數（預設 15）、視需要勾「**☑ 同步保留影片檔**」並選格式
-4. 按「**開始監聽**」
-5. 任務出現在左欄，看到 `🔴 直播模式 · 已就緒` 就是 ffmpeg 已 listen 在 9999
+1. 「+ 新任務」→ 切到「**OBS 錄製**」分頁
+2. 選模式：
+   - 「**錄製＋即時逐字稿**」：邊收串流邊轉字幕
+   - 「**只錄影（不轉逐字稿）**」：只把串流存成檔案，不載入模型、不需要設語言／模型／chunk；錄完再轉（見 [B-6](#b-6-只錄影錄完再轉逐字稿)）
+3. 「監聽 URL」維持預設 `tcp://0.0.0.0:9999?listen=1`（後端會自動補 `?listen=1`，少打也沒關係）
+4. 即時逐字稿模式：語言、chunk 秒數（預設 15）、視需要勾「**☑ 同步保留影片檔**」並選格式；只錄影模式：選錄製格式（預設影片 mkv）
+5. 按「**開始監聽**」（只錄影模式為「**開始錄影**」）
+6. 任務出現在左欄，看到 `🔴 直播模式 · 已就緒`（或 `🎬 只錄影模式 · 已就緒`）就是 ffmpeg 已 listen 在 9999
 
 #### B-2. OBS 端（一次設定即可）
 
@@ -230,6 +234,19 @@ obs     ...  127.0.0.1:NNNNN->127.0.0.1:9999 (ESTABLISHED)
 
 換協定方法：在 meet 表單改 URL，或啟動時帶 `MEET_LIVE_LISTEN_URL`／CLI `--listen-url`。
 
+#### B-6. 只錄影，錄完再轉逐字稿
+
+直播時為了跟上串流只能用小模型；只錄影則完全不跑 Whisper，錄完可以用最準的模型慢慢轉。
+
+1. 錄影任務結束後（停止監聽，或 OBS 停止錄製後等寬限期結束），任務頁會出現「**把錄影轉成逐字稿**」面板
+2. 選模型（選單會依實際錄影長度列出預估時間、是否已下載）與語言 → 按「**轉成逐字稿**」
+3. 會建立一個新的檔案轉錄任務（側欄名稱為「逐字稿 · …」），逐字稿存在錄影同一個資料夾的 `transcript.md`
+4. 中途重連而分成多段的錄影（`recording.mkv`、`recording.2.mkv`…）會先合併音訊再轉
+
+即時逐字稿模式有同步保留錄影時，任務頁也有「用其他模型重新轉錄錄影…」：結果存成 `transcript.<模型>.md`，原本的逐字稿保留。
+
+Claude Code 裡可用 `/recording` skill 一路跑完：開錄 → 等錄完 → 選模型 → 匯出逐字稿（可接著用 `/manuscript-to-summary` 做摘要）。
+
 ---
 
 ## 選擇模型
@@ -304,6 +321,9 @@ ffmpeg -i tcp://0.0.0.0:9999?listen=1 \
 # 直接從 CLI 開直播任務（也會顯示 TUI；OBS 那邊照同樣方式推）
 ./meet-cli --live --label "週會"
 ./meet-cli --live --listen-url 'srt://0.0.0.0:9999?mode=listener'
+
+# 只錄影不轉逐字稿（預設 mkv），錄完到 Web UI 任務頁轉逐字稿
+./meet-cli --live --no-transcribe --label "週會"
 ```
 
 | 參數 | 用途 |
@@ -318,6 +338,8 @@ ffmpeg -i tcp://0.0.0.0:9999?listen=1 \
 | `--listen-url URL` | 直播 listener URL（預設 `tcp://0.0.0.0:9999?listen=1`） |
 | `--chunk-seconds N` | 直播 chunk 秒數（預設 15） |
 | `--label TEXT` | 直播任務在側欄顯示的標籤 |
+| `--record FORMAT` | 直播時同步保留原始檔：音訊 `m4a`／`mp3`／`wav`，影片 `mkv`／`mp4`／`ts` |
+| `--no-transcribe` | 直播只錄影、不轉逐字稿（未給 `--record` 時用 `mkv`） |
 | `--serve` | servers-only；不建任何 job，由 Web UI 控制 |
 | `--outputs-dir DIR` | 後端逐字稿／錄影輸出目錄（注入 `MEET_OUTPUTS_DIR`） |
 | `--web` | 同時提供 Web UI（backend 直接提供 production build，原始碼有變會自動重 build） |
@@ -434,15 +456,28 @@ ffmpeg -i tcp://0.0.0.0:9999?listen=1 \
 | `model` | string | 後端 `WHISPER_LIVE_MODEL` | 這個任務用的模型；不在清單內回 400 |
 | `label` | string | — | 顯示標籤 |
 | `record` | bool | `false` | 是否同步保留影片檔 |
-| `record_format` | string | `mkv` | `mkv` / `mp4` / `ts` / `flv` / `mov` |
+| `record_kind` | string | `audio` | `audio`（只留音軌）/ `video`（影片含音訊） |
+| `record_format` | string | `m4a` / `mkv` | 音訊：`m4a` / `mp3` / `wav`；影片：`mkv` / `mp4` / `ts` / `flv` / `mov` |
+| `transcribe` | bool | `true` | `false` = 只錄影：不載入模型、不產生逐字稿，`record` 必須為 `true`（否則 400）；`model`／`language`／`chunk_seconds` 會被忽略 |
 
-回 `{"id": "...", "listen_url": "...", "chunk_seconds": ..., "record_path": "...", "model": "medium", "recommended_chunk_seconds": 15}`。
+回 `{"id": "...", "listen_url": "...", "chunk_seconds": ..., "record_path": "...", "transcribe": true, "model": "medium", "recommended_chunk_seconds": 15}`（只錄影時 `model`、`recommended_chunk_seconds` 為 `null`）。
 
 `recommended_chunk_seconds` 是該模型建議的最小 chunk；送出的 `chunk_seconds` 比它小就代表可能追不上串流。
 
 ### `GET /api/jobs`、`GET /api/jobs/{id}`
 
-列表 / 詳細。詳細含 `estimate`／`info`／`segments`／`live`／`listen_url`／`record_path`。
+列表 / 詳細。詳細含 `estimate`／`info`／`segments`／`live`／`listen_url`／`record_path`／`transcribe`／`source_job_id`；已結束且有錄影的直播任務另含 `recording_seconds`（ffprobe 量的實際錄影長度，含重連的分段）。
+
+### `POST /api/jobs/{id}/transcribe` — 把錄影轉成逐字稿
+
+把一個**已結束**直播任務的錄影建立成新的檔案轉錄任務。`multipart/form-data`：`model`（預設 `WHISPER_MODEL`）、`language`（預設沿用原任務）、`vad`、`beam_size`。
+
+- 逐字稿存在錄影同一個資料夾：`transcript.md`，已存在時改用 `transcript.<model>.md`（再撞名加 `-2`…）
+- 重連產生的多段錄影會先用 ffmpeg 合併音訊（事件 `preparing`），合併失敗時只轉第一段並發 `warning`
+- 原錄影檔不會被刪除；新任務的 `source_job_id` 指回原任務
+- 沒有錄影回 400、任務還在進行回 409、錄影檔不見回 404
+
+回 `{"id": "...", "model": "large-v3", "output_path": "...", "sources": ["…/recording.mkv", "…/recording.2.mkv"]}`。
 
 ### `GET /api/jobs/{id}/events` — SSE 串流
 
@@ -537,6 +572,9 @@ meet/
 │   └── package.json
 ├── inputs/               （建議放要轉的檔；內容 .gitignore 不會 commit）
 ├── outputs/              逐字稿 .txt + 直播影片檔 .mkv/.mp4 …（同上）
+├── .claude/
+│   ├── skills/           Claude Code skills（recording、manuscript-to-summary、init、update…）
+│   └── shared/meet-service/  skill 共用的 Meet 操作（scripts/meet.py：啟動服務、錄影、等待、轉錄）
 ├── README.md             ← 你正在看
 └── CLI.md                CLI 完整參考（給 AI agent 讀，en-US）
 ```

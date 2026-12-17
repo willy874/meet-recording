@@ -310,16 +310,26 @@ def create_job(host: str, port: int, file_path: Path, language: Optional[str], v
         return r.json()["id"]
 
 
+AUDIO_RECORD_FORMATS = ("m4a", "mp3", "wav")
+VIDEO_RECORD_FORMATS = ("mkv", "mp4", "ts")
+
+
 def create_live_job(host: str, port: int, listen_url: str, language: Optional[str], vad: bool,
                     beam_size: int, chunk_seconds: float, label: Optional[str],
-                    model: Optional[str] = None) -> dict:
+                    model: Optional[str] = None, record_format: Optional[str] = None,
+                    transcribe: bool = True) -> dict:
     url = f"{base_url(host, port)}/api/live"
     data: dict[str, str] = {
         "listen_url": listen_url,
         "vad": "true" if vad else "false",
         "beam_size": str(beam_size),
         "chunk_seconds": str(chunk_seconds),
+        "transcribe": "true" if transcribe else "false",
     }
+    if record_format:
+        data["record"] = "true"
+        data["record_kind"] = "audio" if record_format in AUDIO_RECORD_FORMATS else "video"
+        data["record_format"] = record_format
     if language:
         data["language"] = language
     if label:
@@ -722,7 +732,7 @@ def run_human(args, host: str, port: int) -> int:
     # response instead, which reports the model the backend actually resolved.
     live_model: Optional[str] = None
     if args.live:
-        advice = chunk_advice(args.model, args.chunk_seconds)
+        advice = chunk_advice(args.model, args.chunk_seconds) if not args.no_transcribe else None
         if advice:
             console.print(f"[yellow]warning:[/yellow] {advice}")
         try:
@@ -730,7 +740,7 @@ def run_human(args, host: str, port: int) -> int:
                 host, port, args.listen_url,
                 args.language,
                 not args.no_vad, args.beam_size, args.chunk_seconds, args.label,
-                args.model,
+                args.model, args.record, not args.no_transcribe,
             )
             job_id = resp["id"]
             live_model = resp.get("model")
@@ -931,7 +941,7 @@ def run_json(args, host: str, port: int) -> int:
             _open_browser(web_url, console)
 
     if args.live:
-        advice = chunk_advice(args.model, args.chunk_seconds)
+        advice = chunk_advice(args.model, args.chunk_seconds) if not args.no_transcribe else None
         if advice:
             print(json.dumps({"type": "warning", "message": advice}), flush=True)
         try:
@@ -939,7 +949,7 @@ def run_json(args, host: str, port: int) -> int:
                 host, port, args.listen_url,
                 args.language,
                 not args.no_vad, args.beam_size, args.chunk_seconds, args.label,
-                args.model,
+                args.model, args.record, not args.no_transcribe,
             )
             job_id = resp["id"]
         except httpx.HTTPError as e:
@@ -1009,6 +1019,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chunk-seconds", type=float, default=15.0,
                    help="Live mode rolling chunk size in seconds (default 15)")
     p.add_argument("--label", default=None, help="Live mode display label for the job")
+    p.add_argument("--record", default=None, metavar="FORMAT",
+                   choices=AUDIO_RECORD_FORMATS + VIDEO_RECORD_FORMATS,
+                   help="Live mode: also save the stream next to the transcript. "
+                        "Audio: m4a / mp3 / wav; video (with audio): mkv / mp4 / ts")
+    p.add_argument("--no-transcribe", action="store_true",
+                   help="Live mode: record only, no transcript (implies --record mkv unless "
+                        "--record is given). Transcribe it later from the web UI or "
+                        "POST /api/jobs/{id}/transcribe")
     p.add_argument("-l", "--language", default="zh-TW",
                    help="Language code (default: zh-TW). Accepts: zh-TW, zh-CN, zh, en, ja, ko, … or 'auto'.")
     p.add_argument("--no-vad", action="store_true", help="Disable VAD silence filtering")
@@ -1097,6 +1115,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         # Default to also bringing up the web UI in serve mode — that's the whole point.
         args.web = True
         return run_serve(args, args.host, args.port)
+    if args.no_transcribe and not args.live:
+        print("error: --no-transcribe only applies to --live", file=sys.stderr)
+        return 2
+    if args.no_transcribe and not args.record:
+        args.record = "mkv"
     if not args.live and not args.file:
         print("error: file argument is required (or pass --live, or --serve)", file=sys.stderr)
         return 2
