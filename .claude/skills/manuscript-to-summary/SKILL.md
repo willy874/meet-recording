@@ -17,6 +17,7 @@ STT 逐字稿錯誤多、口語雜訊重，單次糾錯命中率低；本 skill 
 | `MEET_PROJECT` | 環境變數 `MEET_PROJECT`；未設定時為 `SKILL_DIR` 往上三層（本 repo 根目錄） |
 | `KW` | `python3 "$SKILL_DIR/scripts/kw.py"` |
 | 專案根 | 環境變數 `MEET_PROJECTS_DIR`；未設定時為 `$MEET_PROJECT/projects` |
+| 共用模組 | `$MEET_PROJECT/.claude/shared/meet-service/`（Meet 服務的啟動、錄影、轉錄、等待；與 `recording` skill 共用） |
 
 每個專案的目錄結構：
 
@@ -63,21 +64,14 @@ keyword-index.json ──(Step 2 load)──► 套到本次逐字稿糾錯
 
 ### Step 1.6 — 啟動 Meet 轉錄並等待完成
 
-1. **前置檢查**：`$MEET_PROJECT/meet-cli` 不存在或不可執行 → 停下，告知使用者路徑有誤，不要自行找其他位置。
-2. **記錄起始時間**：`START=$(date +%s)`，用來辨識「本次」新建的任務。
-3. **檢查 backend**：`curl -s http://127.0.0.1:7001/api/health`。
-   - **沒有回應** → 用 `Bash` 的 `run_in_background: true` 啟動：
-     ```bash
-     "$MEET_PROJECT/meet-cli" --serve --outputs-dir "<data_dir>" --open
-     ```
-   - **有回應** → `--outputs-dir` 不會生效。讀 health 的 `outputs_dir`，和 `data_dir` 不同就 `POST /api/outputs-dir`（body `{"path": "<data_dir>"}`）切過去，再 `open http://localhost:7001`。
-   - 切換 outputs-dir 會**寫進 `~/.meet/config.json`**，之後的轉錄預設也會存到這個專案。回報時要提醒使用者，並附上原本的 `outputs_dir`，方便切回。
-4. **告知使用者**：Web UI 已開啟（`http://localhost:7001`），請上傳音訊／影片或用 OBS 直播開始轉錄；完成後本 skill 會自動接手。
-5. **等待轉錄完成**：用 `Monitor` 的 until-loop 輪詢 `GET http://127.0.0.1:7001/api/jobs`（約 15 秒一次），條件為「存在 `created_at >= START` 且 `status` 為 `done`／`error`／`cancelled` 的任務」。不要用前景 sleep 迴圈。
-   - `error`／`cancelled` → 回報狀態與 `error` 欄位，用 `AskUserQuestion` 問使用者要重新轉錄還是結束。
-   - 同時有多筆完成的任務 → `AskUserQuestion` 讓使用者挑選。
-6. **取得逐字稿**：取 `data_dir` 下最新修改的 `<YYYYMMDDHHmmss>-<n>/transcript.md`（同目錄的 `recording.mkv` 不需讀取）。找不到時改用 `GET /api/jobs/{id}/output`。
-7. Meet 服務保持運作，不主動關閉（使用者可能接著轉下一場）。
+Meet 的操作都在共用模組 [`../../shared/meet-service/README.md`](../../shared/meet-service/README.md)（以下稱「共用模組」，`MEET` 定義在那裡），先讀它。
+
+1. 共用模組 §1：`$MEET ensure --outputs-dir "<data_dir>" --open`，記下 `base_url`。
+2. 問使用者逐字稿要從哪來（`AskUserQuestion`）：
+   - **用 OBS 錄一場** → 照 `recording` skill 的 Step 3–5 走（`$MEET record` 開錄 → 等錄影結束 → 選模型轉成逐字稿），拿到轉錄任務的 id。
+   - **上傳音訊／影片檔** → 先記 `START=$(date +%s)`，請使用者在 Web UI（`base_url`）的「檔案上傳」分頁上傳並開始轉錄，再依共用模組 §3 背景執行 `$MEET --base-url <base_url> wait --since $START --kind transcript`。
+3. 共用模組 §5：`$MEET --base-url <base_url> transcript <轉錄任務 id>` 取得 `output_path`，作為本次的逐字稿（同目錄的錄影檔不需讀取）。
+4. 回報時若 `outputs_dir_persisted: true`，要提醒使用者並附上 `previous_outputs_dir`（Step 6）。
 
 ### Step 2 — 先驗載入（必做）
 
@@ -131,5 +125,5 @@ keyword-index.json ──(Step 2 load)──► 套到本次逐字稿糾錯
 
 - 「幫我把 `<path>/transcript.md` 整理成會議摘要」
 - 「整理今天 cms 的 retro」
-- 「開 Meet 錄一場，錄完幫我摘要」
+- 「開 Meet 錄一場，錄完幫我摘要」（錄影與轉逐字稿走 `recording` skill 的流程）
 - 「這份逐字稿轉成摘要，名詞參照 skymove」
