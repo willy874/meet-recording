@@ -35,3 +35,9 @@ outputs/
 .claude/skills/skymove-mom
 # manuscript-to-summary per-project data (dictionary, summaries, transcripts)
 projects/
+
+# Playwright MCP browser-test artifacts (screenshots, snapshots, logs)
+.playwright-mcp/
+
+# Meeting reports generated at repo root — meeting content, not code
+/k36-cms-meeting-20261120.html
